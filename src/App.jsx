@@ -239,13 +239,33 @@ button[data-ghost]:hover:not(:disabled) {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-async function callClaude(body) {
-  // web_search_20250305 is server-side — Anthropic runs it automatically.
-  // Never intercept tool_use for it; just await the final text response.
-  const res = await fetch("/api/claude", {
+// Convert Claude-style call into Gemini format and proxy through /api/gemini
+async function callGemini({ system, messages, tools }) {
+  const contents = messages.map(m => {
+    const parts = Array.isArray(m.content)
+      ? m.content.map(c => {
+          if (c.type === "text") return { text: c.text };
+          // Claude document → Gemini inline_data (for PDFs)
+          if (c.type === "document" && c.source?.type === "base64")
+            return { inline_data: { mime_type: c.source.media_type, data: c.source.data } };
+          return { text: typeof c === "string" ? c : JSON.stringify(c) };
+        })
+      : [{ text: m.content }];
+    return { role: m.role === "assistant" ? "model" : "user", parts };
+  });
+
+  const body = {
+    ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+    contents,
+    // Use Google Search grounding when URL extraction needs web access
+    ...(tools ? { tools: [{ google_search: {} }] } : {}),
+    generationConfig: { maxOutputTokens: 2048, temperature: 0.1 },
+  };
+
+  const res = await fetch("/api/gemini", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model: "claude-sonnet-4-20250514", max_tokens: 2048, ...body }),
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -254,6 +274,15 @@ async function callClaude(body) {
   const data = await res.json();
   if (data.error) throw new Error(data.error.message || "API error");
   return data;
+}
+
+// Pull text out of Gemini's response format
+function extractText(data) {
+  return (data.candidates?.[0]?.content?.parts || [])
+    .filter(p => p.text)
+    .map(p => p.text)
+    .join(" ")
+    .trim();
 }
 
 function parseJSON(text) {
@@ -423,7 +452,7 @@ function OnboardingBanner({ onDismiss }) {
         <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", marginBottom:16 }}>
           <div>
             <p style={{ fontFamily:"var(--font-head)", fontWeight:800, fontSize:18, color:"#fff", marginBottom:3 }}>
-              Welcome to The Grind Log
+              Welcome to The Grind Log 👋
             </p>
             <p style={{ fontSize:13, color:"rgba(255,255,255,0.8)", lineHeight:1.4 }}>
               Dam good job tracking. Log every application, score every match, land the job.
@@ -761,8 +790,8 @@ Return raw JSON only. Example: {"name":"Jane Smith","currentTitle":"Engineer","y
       } else {
         messages = [{ role:"user", content:`${prompt}\n\nResume text:\n${extracted.data.slice(0,8000)}` }];
       }
-      const data = await callClaude({ system:"You extract structured data from resumes. Return ONLY valid JSON — no markdown, no backticks, no preamble.", messages });
-      const text = data.content.filter(b => b.type==="text").map(b => b.text).join("");
+      const data = await callGemini({ system:"You extract structured data from resumes. Return ONLY valid JSON — no markdown, no backticks, no preamble.", messages });
+      const text = extractText(data);
       const parsed = parseJSON(text);
       onResumeChange({
         ...parsed,
@@ -918,11 +947,11 @@ function JobSuggestions({ resumeData }) {
     setLoading(true); setError(""); setSuggestions(null);
     try {
       const ctx = `Title: ${resumeData.currentTitle||""}\nExp: ${resumeData.yearsExperience||"?"} yrs\nSkills: ${(resumeData.skills||[]).join(", ")}\nSummary: ${resumeData.summary||""}`;
-      const data = await callClaude({
+      const data = await callGemini({
         system:"Suggest job titles based on resume. Return ONLY valid JSON array, no markdown.",
         messages:[{ role:"user", content:`Suggest 12 job titles for this candidate, best match first, each graded A–F.\nResume: ${ctx}\nReturn: [{"title":"...","grade":"A","reason":"1 sentence why"},...]` }],
       });
-      const text = data.content.filter(b => b.type==="text").map(b => b.text).join("");
+      const text = extractText(data);
       setSuggestions(parseJSON(text));
       toast("Job titles generated! Great options ahead. 🎯", "success");
     } catch(e) { setError("Could not generate. Try again."); }
@@ -1007,7 +1036,7 @@ function AddJobForm({ onAdd }) {
     if (!trimmed.startsWith("http")) { setError("Enter a valid URL starting with http://"); return; }
     setLoading(true); setError(""); setPhase("Fetching job details…");
     try {
-      const data = await callClaude({
+      const data = await callGemini({
         tools:[{ type:"web_search_20250305", name:"web_search" }],
         system:`You are a job posting extractor. Search for the job posting at the given URL and extract the following fields.
 Return ONLY a single valid JSON object with NO markdown, NO backticks, NO explanation — just raw JSON.
@@ -1022,17 +1051,7 @@ Example output format:
         messages:[{ role:"user", content:`Search for and extract the job posting details from this URL: ${trimmed}\n\nReturn only the JSON object.` }],
       });
       setPhase("Parsing…");
-      // Collect ALL text blocks — web_search embeds answer text after tool_result blocks
-      const allText = (data.content || [])
-        .filter(b => b.type === "text")
-        .map(b => b.text)
-        .join(" ");
-      // Also check inside tool_result content if present
-      const toolResultText = (data.content || [])
-        .filter(b => b.type === "tool_result")
-        .flatMap(b => Array.isArray(b.content) ? b.content.filter(c => c.type === "text").map(c => c.text) : [])
-        .join(" ");
-      const fullText = allText + " " + toolResultText;
+      const fullText = extractText(data);
       if (!fullText.trim()) throw new Error("Empty response from API");
       const info = parseJSON(fullText);
       onAdd({ id:Date.now().toString(), url:trimmed, title:info.title||"Unknown Title",
@@ -1053,7 +1072,7 @@ Example output format:
       <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:14 }}>
         <div>
           <p style={{ fontFamily:"var(--font-head)", fontWeight:700, fontSize:14, marginBottom:1 }}>Log an Application</p>
-          <p style={{ fontSize:11, color:"var(--text3)" }}>Every one you log is progress. Keep stacking them up. 🪵</p>
+          <p style={{ fontSize:11, color:"var(--text3)" }}>Every one you log is progress. Keep stacking them up. 🧱</p>
         </div>
         <button onClick={() => { setManual(m => !m); setError(""); }} style={{ fontSize:11 }}>
           <i className={`ti ${manual ? "ti-link" : "ti-pencil"}`} style={{ fontSize:11 }} />
@@ -1293,9 +1312,9 @@ function Footer() {
       <div style={{ maxWidth:900, margin:"0 auto" }}>
         <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", flexWrap:"wrap", gap:14, marginBottom:16 }}>
           <div>
-            <p style={{ fontFamily:"var(--font-head)", fontWeight:700, fontSize:16, marginBottom:4 }}>The Grind Log</p>
+            <p style={{ fontFamily:"var(--font-head)", fontWeight:800, fontSize:16, marginBottom:4 }}>The Grind Log</p>
             <p style={{ fontSize:12, color:"var(--text3)", lineHeight:1.5 }}>
-              Built by <span style={{ color:"var(--text2)", fontWeight:600 }}>Jacob M.</span>
+              Built by <span style={{ color:"var(--text2)", fontWeight:600 }}>Jacob Montoya</span>
               {" "}· Free & open to everyone · No account required 🤝
             </p>
           </div>
@@ -1398,7 +1417,7 @@ export default function App() {
         `Description: ${job.description || "No description available"}`,
       ].join("\n");
 
-      const data = await callClaude({
+      const data = await callGemini({
         system: `You are a career coach scoring how well a candidate's resume matches a job posting.
 Grade the match A through F using this scale:
 A = Excellent — candidate meets nearly all requirements, strong chance of getting an interview
@@ -1412,7 +1431,7 @@ Format: {"grade":"B","reason":"2-3 specific sentences explaining the grade","str
         messages: [{ role: "user", content: `Score this resume against this job.\n\n--- RESUME ---\n${resumeCtx}\n\n--- JOB POSTING ---\n${jobCtx}\n\nReturn only the JSON object.` }],
       });
 
-      const text = data.content.filter(b => b.type==="text").map(b => b.text).join("");
+      const text = extractText(data);
       const score = parseJSON(text);
       setJobs(prev => { const u = prev.map(j => j.id===jobId ? {...j, matchScore:{...score, loading:false}} : j); save("tgl-jobs",u); return u; });
       addToast(`${job.title} scored: ${score.grade} — ${GRADE_META[score.grade]?.desc} ${GRADE_META[score.grade]?.star}`, "success");
@@ -1475,14 +1494,14 @@ Format: {"grade":"B","reason":"2-3 specific sentences explaining the grade","str
                 <div style={{
                   background: dark ? "rgba(255,255,255,0.92)" : "transparent",
                   borderRadius: dark ? 8 : 0,
-                  padding: dark ? "3px 6px" : 0,
+                  padding: dark ? "3px 8px" : 0,
                   transition: "all 0.3s",
                   display: "inline-flex",
                 }}>
                   <img src={LOGO_B64} alt="The Grind Log"
-                    style={{ height:75, width:"auto", display:"block" }} />
+                    style={{ height:40, width:"auto", display:"block" }} />
                 </div>
-                <p className="hide-mobile" style={{ fontSize:12, color:"var(--text3)", fontWeight:600, marginLeft:2 }}>
+                <p className="hide-mobile" style={{ fontSize:10, color:"var(--text3)", marginLeft:2 }}>
                   Dam good job tracking.
                 </p>
               </div>
@@ -1501,8 +1520,6 @@ Format: {"grade":"B","reason":"2-3 specific sentences explaining the grade","str
             </div>
           </div>
         </header>
-
-       
 
         {/* Main */}
         <main>
